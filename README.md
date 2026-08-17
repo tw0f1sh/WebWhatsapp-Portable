@@ -1,58 +1,57 @@
-# WhatsApp Web Portable – Version 5.3
+# WhatsApp Web Portable v5.5
 
-## Struktur
+Schlanke portable Windows-Version auf Basis von Python, Playwright und Chromium.
 
-- `Setup.bat` – Ersteinrichtung.
-- `Features.bat` – Start, Update, Reparatur, Theme, Mikrofon, Profilreset und EXE-Build.
-- `WhatsAppWeb.pyw` – eigentliche App sowie Setup-/Wartungslogik.
-- `assets\whatsapp_web_py.ico` – Icon für Python-/Setup-Betrieb und EXE-Build.
+## Dateien
+
+- `WhatsAppWeb.pyw` – App, Setup-/Runtime-/Taskleistenlogik und EXE-Build.
+- `Setup.bat` – Erstinstallation: lokale `.venv`, Playwright/Chromium, Darkmode, Mikrofon und Shortcut.
+- `Features.bat` – Wartung, Theme, Mikrofon, Reparatur, Shortcut und EXE-Build.
+- `assets\whatsapp_web_py.ico` – WhatsApp-Icon.
+- `WhatsApp Web Portable.lnk` – wird durch Setup bzw. die EXE erzeugt.
+
+## EXE Self-Heal
+
+Die über `Features.bat` → **11** erzeugte `WhatsAppWebPortable.exe` enthält:
+
+- `WhatsAppWeb.pyw`
+- `Setup.bat`
+- `Features.bat`
+- `assets\whatsapp_web_py.ico`
+- die komplette Setup-/Self-Heal-Logik
+
+Beim EXE-Start werden fehlende Dateien selbst repariert:
+
+- `runtime\app\WhatsAppWeb.pyw` wird aus der EXE immer auf den EXE-Stand gebracht;
+- fehlende `WhatsAppWeb.pyw`, `Setup.bat` und `Features.bat` im Hauptordner werden wiederhergestellt;
+- ein fehlendes Icon wird wiederhergestellt;
+- eine fehlende oder wegen EXE-Version/Ordnerpfad veraltete `WhatsApp Web Portable.lnk` wird automatisch neu erzeugt;
+- eine fehlende `.venv` wird neu angelegt; Playwright/Chromium können weiterhin extern aktualisiert/repariert werden.
+
+Vorhandene Quell-BAT/PYW-Dateien im Hauptordner werden von einer älteren EXE **nicht überschrieben**. Damit kann eine alte EXE keinen neueren manuellen Quellstand zurückstufen.
 
 ## Setup
 
-Python 3.14.X oder höher wird benötigt.
+`Setup.bat` ausführen. Es richtet Darkmode und Mikrofon direkt ein und erstellt die Verknüpfung im selben Ordner.
 
-1. ZIP in einen normalen beschreibbaren Ordner entpacken.
-2. `Setup.bat` starten.
-3. Danach `WhatsApp Web Portable.lnk` verwenden.
+## Features
 
-Das normale `Setup.bat` verlinkt bewusst immer den aktuellen `WhatsAppWeb.pyw`-Stand. Eine eventuell noch im Ordner liegende ältere `WhatsAppWebPortable.exe` kann dadurch die neue Version nicht mehr unbemerkt überstimmen. Erst **Features → 11** erstellt die aktuelle EXE und stellt den Shortcut anschließend auf diese EXE um.
+`Features.bat` enthält:
 
-Das Setup erzeugt/aktualisiert:
+1. WhatsApp starten
+2. Playwright + Chromium aktualisieren
+3. hängende eigene Prozesse / Profil-Lock reparieren
+4. Shortcut neu erstellen / Taskleisten-ID setzen
+5.–7. Dark / Light / System
+8.–9. Mikrofon an / aus
+10. Profil/Login löschen
+11. Portable EXE bauen
 
-- `.venv` – lokale Python-Umgebung
-- `runtime\playwright-browsers` – Chromium
-- `data\profile` – WhatsApp-Profil/Login
-- `data\config.json` – Einstellungen
-- `data\runtime.log` – Betriebs-/Fehlerlog
+## Download / Voice / Anrufe
 
-Darkmode und Mikrofon für WhatsApp Web werden beim Setup aktiviert. Die Kamera wird nicht pauschal freigegeben.
-
-## Downloads / Speichern unter
-
-WhatsApp-Downloads werden über Playwright abgefangen und über den nativen Windows-Dialog **Speichern unter** gespeichert. Beim ersten Mal ist der Windows-Desktop Standardordner, danach der zuletzt verwendete Ordner.
-
-## Portable EXE
-
-`Features.bat` → **11** erzeugt `WhatsAppWebPortable.exe`.
-
-Die One-File-EXE integriert:
-
-- den App-Code aus `WhatsAppWeb.pyw`,
-- die Setup-Logik,
-- eine eingebettete Kopie von `Setup.bat`,
-- das Icon als EXE-Ressource und eingebettetes Asset.
-
-Beim ersten Start legt die EXE die veränderliche Runtime neben sich an und richtet `.venv`, Playwright/Chromium, Darkmode, Mikrofon und Shortcut ein. Playwright und Chromium bleiben absichtlich außerhalb der EXE, damit sie unabhängig von der EXE aktualisiert werden können.
-
-Im EXE-Modus wird die eigentliche App jetzt über `python.exe` mit `CREATE_NO_WINDOW` gestartet statt über `pythonw.exe`. Es erscheint weiterhin **kein CMD-Fenster**, aber Interpreterfehler können zusätzlich in `data\python-child.log` erfasst werden.
-
-Für das Anlegen/Aktualisieren der externen `.venv` wird weiterhin ein installiertes Python 3 (`py.exe` oder `python.exe`) benötigt.
+Downloads werden über Playwright abgefangen und über einen nativen Windows-Speichern-Dialog gespeichert; Standard ist beim ersten Mal der Desktop. Mikrofon wird nur für `https://web.whatsapp.com` freigegeben. Die Kamera wird nicht pauschal freigegeben.
 
 ## Diagnose
 
-Falls ein Start weiterhin fehlschlägt, sind relevant:
-
-- `data\runtime.log`
-- bei EXE-Start zusätzlich `data\python-child.log`
-
-Die letzten Zeilen werden bei einem fehlgeschlagenen EXE-Start automatisch im Fehlerdialog angezeigt.
+- `data\runtime.log` – App-/Setup-/Self-Heal-Protokoll
+- `data\python-child.log` – frühe Fehler beim EXE-Kindprozess

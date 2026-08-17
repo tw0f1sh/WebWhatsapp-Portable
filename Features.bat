@@ -17,7 +17,7 @@ echo =====================================================
 echo   1  WhatsApp starten
 echo   2  Playwright + Chromium aktualisieren
 echo   3  Haengende Prozesse / Profil-Lock reparieren
-echo   4  Shortcut neu erstellen
+echo   4  Shortcut neu erstellen / Taskleisten-ID setzen
 echo   5  Theme: Dark
 echo   6  Theme: Light
 echo   7  Theme: System

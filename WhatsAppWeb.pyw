@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import datetime as dt
 import json
 import os
@@ -11,15 +12,17 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import traceback
+import uuid
 from typing import Any
 
 APP_NAME = "WhatsApp Web Portable"
-APP_ID = "twofish93.whatsappwebportable"
+APP_ID = "twofish1337.whatsappwebportable"
 WHATSAPP_URL = "https://web.whatsapp.com/"
 WHATSAPP_ORIGIN = "https://web.whatsapp.com"
-MUTEX_NAME = r"Local\twofish93_whatsapp_web_portable_single_instance"
-VERSION = "5.3"
+MUTEX_NAME = r"Local\twofish1337_whatsapp_web_portable_single_instance"
+VERSION = "5.5"
 FROZEN = bool(getattr(sys, "frozen", False))
 
 # WA_PORTABLE_ROOT wird vom gebauten EXE-Bootstrap gesetzt. Dadurch bleiben
@@ -36,6 +39,7 @@ ICON = ROOT / "assets" / "whatsapp_web_py.ico"
 SHORTCUT = ROOT / f"{APP_NAME}.lnk"
 SCRIPT = Path(os.environ.get("WA_APP_SCRIPT", str(ROOT / "WhatsAppWeb.pyw"))).resolve()
 SETUP_BAT = ROOT / "Setup.bat"
+FEATURES_BAT = ROOT / "Features.bat"
 VENV = ROOT / ".venv"
 VENV_PYTHON = VENV / "Scripts" / "python.exe"
 VENV_PYTHONW = VENV / "Scripts" / "pythonw.exe"
@@ -52,6 +56,25 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "window_height": 900,
     "last_save_directory": "",
 }
+
+
+def set_process_app_user_model_id() -> bool:
+    """Give launcher/Python wrapper the same stable Windows taskbar identity."""
+    if os.name != "nt":
+        return False
+    try:
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        fn = shell32.SetCurrentProcessExplicitAppUserModelID
+        fn.argtypes = [ctypes.c_wchar_p]
+        fn.restype = ctypes.c_int32
+        return int(fn(APP_ID)) >= 0
+    except Exception:
+        return False
+
+
+# Must happen before any UI is created. The Chromium child window receives the
+# same ID separately once its HWND exists.
+_PROCESS_APP_ID_SET = set_process_app_user_model_id()
 
 
 def win_hidden_kwargs() -> dict[str, Any]:
@@ -198,7 +221,7 @@ def setup_project(*, show_result: bool = True) -> int:
         return 1
     log("Setup abgeschlossen.")
     if show_result:
-        message("Setup abgeschlossen: Runtime aktuell, Darkmode aktiv, Mikrofon aktiv und Shortcut erstellt.")
+        message("Setup abgeschlossen: Runtime aktuell, Darkmode aktiv, Mikrofon aktiv sowie Shortcut/Taskleisten-ID eingerichtet.")
     return 0
 
 
@@ -258,6 +281,246 @@ def set_microphone(enabled: bool, *, show_result: bool = True) -> int:
     return 0
 
 
+# --- Windows taskbar identity -------------------------------------------------
+# Sicherheitsprinzip v5.5:
+# - Niemals Dateien im Windows-Ordner "User Pinned\\TaskBar" enumerieren,
+#   überschreiben oder über deren PropertyStore verändern.
+# - Die feste AppUserModelID wird ausschließlich auf unserer eigenen .lnk und
+#   auf die tatsächlich zu WhatsApp gehörenden Chromium-HWNDs gesetzt.
+# Microsoft empfiehlt bei vorhandenem Shortcut die AppUserModelID direkt auf
+# diesem Shortcut; Relaunch*-Fensterproperties sind dann nicht erforderlich.
+_TASKBAR_IDENTITY_MARKED_HANDLES: set[int] = set()
+_LOADED_ICON_HANDLES: list[int] = []
+
+
+def _win_guid(guid_text: str) -> Any:
+    GUID = getattr(_win_guid, "_GUID", None)
+    if GUID is None:
+        class GUID(ctypes.Structure):  # type: ignore[no-redef]
+            _fields_ = [
+                ("Data1", ctypes.c_ulong),
+                ("Data2", ctypes.c_ushort),
+                ("Data3", ctypes.c_ushort),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+        setattr(_win_guid, "_GUID", GUID)
+    value = uuid.UUID(guid_text)
+    return GUID(
+        value.time_low,
+        value.time_mid,
+        value.time_hi_version,
+        (ctypes.c_ubyte * 8).from_buffer_copy(value.bytes[8:]),
+    )
+
+
+def _set_windows_property_store_strings(store_ptr: Any, values: list[tuple[Any, str]]) -> bool:
+    HRESULT = ctypes.c_long
+    VT_LPWSTR = 31
+
+    class PROPVARIANT_UNION(ctypes.Union):
+        _fields_ = [("pwszVal", ctypes.c_wchar_p), ("_padding", ctypes.c_ulonglong)]
+
+    class PROPVARIANT(ctypes.Structure):
+        _anonymous_ = ("value",)
+        _fields_ = [
+            ("vt", ctypes.c_ushort),
+            ("wReserved1", ctypes.c_ushort),
+            ("wReserved2", ctypes.c_ushort),
+            ("wReserved3", ctypes.c_ushort),
+            ("value", PROPVARIANT_UNION),
+        ]
+
+    class IPropertyStoreVtbl(ctypes.Structure):
+        pass
+
+    class IPropertyStore(ctypes.Structure):
+        pass
+
+    IPropertyStoreVtbl._fields_ = [
+        ("QueryInterface", ctypes.c_void_p),
+        ("AddRef", ctypes.c_void_p),
+        ("Release", ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)),
+        ("GetCount", ctypes.c_void_p),
+        ("GetAt", ctypes.c_void_p),
+        ("GetValue", ctypes.c_void_p),
+        ("SetValue", ctypes.WINFUNCTYPE(HRESULT, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)),
+        ("Commit", ctypes.WINFUNCTYPE(HRESULT, ctypes.c_void_p)),
+    ]
+    IPropertyStore._fields_ = [("lpVtbl", ctypes.POINTER(IPropertyStoreVtbl))]
+
+    store = ctypes.cast(store_ptr, ctypes.POINTER(IPropertyStore))
+    buffers: list[Any] = []
+    ok = True
+    try:
+        for key, text in values:
+            buffer = ctypes.create_unicode_buffer(str(text))
+            buffers.append(buffer)
+            pv = PROPVARIANT()
+            pv.vt = VT_LPWSTR
+            pv.pwszVal = ctypes.cast(buffer, ctypes.c_wchar_p)
+            if store.contents.lpVtbl.contents.SetValue(store_ptr, ctypes.byref(key), ctypes.byref(pv)) < 0:
+                ok = False
+        if store.contents.lpVtbl.contents.Commit(store_ptr) < 0:
+            ok = False
+    finally:
+        try:
+            store.contents.lpVtbl.contents.Release(store_ptr)
+        except Exception:
+            pass
+    return ok
+
+
+def _app_id_property_values() -> list[tuple[Any, str]]:
+    if os.name != "nt":
+        return []
+
+    class PROPERTYKEY(ctypes.Structure):
+        _fields_ = [
+            ("fmtid", type(_win_guid("00000000-0000-0000-0000-000000000000"))),
+            ("pid", ctypes.c_ulong),
+        ]
+
+    app_model_fmtid = _win_guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3")
+    return [(PROPERTYKEY(app_model_fmtid, 5), APP_ID)]
+
+
+def set_window_taskbar_properties(hwnd: int) -> bool:
+    if os.name != "nt" or not hwnd:
+        return False
+    initialized = False
+    try:
+        from ctypes import wintypes
+        values = _app_id_property_values()
+        iid_property_store = _win_guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")
+        hr_init = int(ctypes.windll.ole32.CoInitialize(None))
+        initialized = hr_init >= 0
+        store_ptr = ctypes.c_void_p()
+        shell32 = ctypes.windll.shell32
+        shell32.SHGetPropertyStoreForWindow.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(type(iid_property_store)),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        shell32.SHGetPropertyStoreForWindow.restype = ctypes.c_long
+        hr = shell32.SHGetPropertyStoreForWindow(
+            wintypes.HWND(hwnd), ctypes.byref(iid_property_store), ctypes.byref(store_ptr)
+        )
+        if hr < 0 or not store_ptr.value:
+            return False
+        return _set_windows_property_store_strings(store_ptr, values)
+    except Exception as exc:
+        log(f"Taskleisten-ID: Fenster {hwnd} konnte nicht markiert werden: {exc}")
+        return False
+    finally:
+        if initialized:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
+def set_shortcut_taskbar_properties(shortcut_path: Path) -> bool:
+    """Setzt nur die AUMID auf unserer eigenen .lnk; keine Pinned-Ordner."""
+    if os.name != "nt" or not shortcut_path.exists():
+        return False
+    initialized = False
+    try:
+        values = _app_id_property_values()
+        iid_property_store = _win_guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")
+        hr_init = int(ctypes.windll.ole32.CoInitialize(None))
+        initialized = hr_init >= 0
+        store_ptr = ctypes.c_void_p()
+        shell32 = ctypes.windll.shell32
+        shell32.SHGetPropertyStoreFromParsingName.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(type(iid_property_store)),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        shell32.SHGetPropertyStoreFromParsingName.restype = ctypes.c_long
+        GPS_READWRITE = 0x00000002
+        hr = shell32.SHGetPropertyStoreFromParsingName(
+            str(shortcut_path), None, GPS_READWRITE,
+            ctypes.byref(iid_property_store), ctypes.byref(store_ptr),
+        )
+        if hr < 0 or not store_ptr.value:
+            log(f"Taskleisten-ID: PropertyStore nicht verfügbar für {shortcut_path} (HRESULT {hr}).")
+            return False
+        return _set_windows_property_store_strings(store_ptr, values)
+    except Exception as exc:
+        log(f"Taskleisten-ID: Eigener Shortcut konnte nicht markiert werden: {shortcut_path}: {exc}")
+        return False
+    finally:
+        if initialized:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
+def sync_own_shortcut_identity(*, show_result: bool = False) -> bool:
+    """Aktualisiert ausschließlich WhatsApp Web Portable.lnk im Projektordner."""
+    if os.name != "nt" or not SHORTCUT.exists():
+        return False
+    ok = set_shortcut_taskbar_properties(SHORTCUT)
+    log(f"Eigene Shortcut-Identität: AppID={APP_ID}; gesetzt={ok}; Pfad={SHORTCUT}")
+    if show_result:
+        if ok:
+            message("AppUserModelID der eigenen Verknüpfung wurde aktualisiert.")
+        else:
+            message("AppUserModelID der eigenen Verknüpfung konnte nicht gesetzt werden.\n\nSiehe data\\runtime.log", error=True)
+    return ok
+
+
+def set_window_icon(hwnd: int) -> bool:
+    if os.name != "nt" or not hwnd or not ICON.exists():
+        return False
+    try:
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x00000010
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        user32.LoadImageW.restype = wintypes.HANDLE
+        big_icon = user32.LoadImageW(None, str(ICON), IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+        small_icon = user32.LoadImageW(None, str(ICON), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+        if big_icon:
+            _LOADED_ICON_HANDLES.append(int(big_icon))
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, big_icon)
+        if small_icon:
+            _LOADED_ICON_HANDLES.append(int(small_icon))
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small_icon)
+        return bool(big_icon or small_icon)
+    except Exception as exc:
+        log(f"Taskleisten-ID: Icon für Fenster {hwnd} konnte nicht gesetzt werden: {exc}")
+        return False
+
+
+def sync_chromium_taskbar_windows(pids: set[int], tagged: set[int]) -> int:
+    if os.name != "nt" or not pids:
+        return 0
+    changed = 0
+    for hwnd in visible_window_handles(pids):
+        if hwnd in tagged:
+            continue
+        icon_ok = set_window_icon(hwnd)
+        props_ok = set_window_taskbar_properties(hwnd)
+        if icon_ok or props_ok:
+            tagged.add(hwnd)
+            _TASKBAR_IDENTITY_MARKED_HANDLES.add(hwnd)
+            changed += 1
+    if changed:
+        log(f"Taskleisten-ID: {changed} Chromium-Fenster mit AppID/Icon markiert.")
+    return changed
+
+
 def create_shortcut(*, show_result: bool = True, prefer_exe: bool = True) -> int:
     if os.name != "nt":
         return 1
@@ -271,7 +534,7 @@ def create_shortcut(*, show_result: bool = True, prefer_exe: bool = True) -> int
         if not target.exists():
             target = Path(sys.executable)
         arguments = f'"{SCRIPT}"'
-    shortcut_icon = target if target.suffix.lower() == ".exe" and target.exists() else ICON
+    shortcut_icon = ICON if ICON.exists() else target
     env = {
         "WA_SHORTCUT": str(SHORTCUT),
         "WA_TARGET": str(target),
@@ -297,10 +560,13 @@ $s.Save()
         if show_result:
             message("Shortcut konnte nicht erstellt werden.\n\nSiehe data\\runtime.log", error=True)
         return 1
-    if show_result:
-        message(f"Shortcut erstellt:\n{SHORTCUT}")
-    return 0
 
+    identity_ok = sync_own_shortcut_identity(show_result=False)
+    log(f"Shortcut erstellt: {SHORTCUT}; Ziel={target}; AppID gesetzt={identity_ok}.")
+    if show_result:
+        suffix = "" if identity_ok else "\nHinweis: AppUserModelID konnte nicht gesetzt werden; siehe runtime.log."
+        message(f"Shortcut erstellt:\n{SHORTCUT}{suffix}")
+    return 0
 
 def powershell_pids(filter_script: str) -> list[int]:
     code, out = run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", filter_script], timeout=30)
@@ -551,6 +817,11 @@ def launch(*, profile_retry: bool = False, install_retry: bool = False) -> int:
     log(f"App-Start Version {VERSION}; Python={sys.executable}; ROOT={ROOT}")
     log("Startphase 1/5: Konfiguration laden.")
     cfg = read_config()
+    if os.name == "nt":
+        log(f"Windows-AppID aktiv: {APP_ID}; Prozess-ID gesetzt={_PROCESS_APP_ID_SET}.")
+        if not SHORTCUT.exists():
+            log("Eigener Shortcut fehlt; stille Neuerstellung wird versucht.")
+            create_shortcut(show_result=False)
 
     log("Startphase 2/5: Runtime prüfen.")
     if runtime_update_due(cfg):
@@ -621,6 +892,21 @@ def launch(*, profile_retry: bool = False, install_retry: bool = False) -> int:
         window_started = True
         log("WhatsApp-Fenster gestartet.")
 
+        # Chromium ist ein separater Prozess. Daher bekommt sein echtes HWND
+        # dieselbe AppUserModelID wie Launcher und Shortcut. Das verhindert das
+        # zweite Chromium-Symbol neben dem angehefteten WhatsApp-Icon.
+        browser_pids = set(own_chromium_pids())
+        tagged_taskbar_windows: set[int] = set()
+        for _ in range(20):
+            if sync_chromium_taskbar_windows(browser_pids, tagged_taskbar_windows):
+                break
+            time.sleep(0.10)
+        if tagged_taskbar_windows:
+            log(f"Taskleisten-ID auf Chromium-Fenster gesetzt: {len(tagged_taskbar_windows)} HWND(s).")
+        else:
+            log("Hinweis: Chromium-HWND für Taskleisten-ID konnte beim Start noch nicht gesetzt/gefunden werden.")
+        next_taskbar_scan = time.monotonic() + 1.0
+
         # Beim Schließen des letzten Chromium-App-Fensters kann Playwright den
         # gerade laufenden wait_for_timeout()-Aufruf mit einem Target-Closed-
         # Fehler abbrechen. Das ist ein normaler Benutzer-Shutdown, kein Fehler.
@@ -629,6 +915,11 @@ def launch(*, profile_retry: bool = False, install_retry: bool = False) -> int:
                 pages = [p for p in context.pages if not p.is_closed()]
                 if not pages:
                     break
+                if os.name == "nt" and time.monotonic() >= next_taskbar_scan:
+                    # Erfasst auch später erzeugte Chromium-Top-Level-Fenster,
+                    # z. B. einen separaten Audioanruf-/Popup-Dialog.
+                    sync_chromium_taskbar_windows(browser_pids, tagged_taskbar_windows)
+                    next_taskbar_scan = time.monotonic() + 1.0
                 pages[0].wait_for_timeout(500)
             except PlaywrightError as exc:
                 if is_normal_target_close(exc):
@@ -718,6 +1009,8 @@ def build_launcher_exe() -> int:
     ]
     if SETUP_BAT.exists():
         cmd += ["--add-data", f"{SETUP_BAT}{os.pathsep}embedded"]
+    if FEATURES_BAT.exists():
+        cmd += ["--add-data", f"{FEATURES_BAT}{os.pathsep}embedded"]
     if ICON.exists():
         cmd += ["--icon", str(ICON), "--add-data", f"{ICON}{os.pathsep}embedded/assets"]
     cmd += [str(SCRIPT)]
@@ -730,8 +1023,9 @@ def build_launcher_exe() -> int:
     create_shortcut(show_result=False)
     message(
         "EXE erstellt:\n" + str(LAUNCHER_EXE) +
-        "\n\nEnthalten: App-Code, Setup-Code und Icon. "
-        "Playwright/Chromium bleiben absichtlich extern und aktualisierbar."
+        "\n\nEnthalten: App-Code, Setup/Features und Icon. "
+        "Fehlende Projektdateien/Shortcut werden beim EXE-Start selbst repariert; "
+        "Playwright/Chromium bleiben extern und aktualisierbar."
     )
     return 0
 
@@ -746,6 +1040,18 @@ def _copy_if_changed(source: Path, target: Path) -> None:
     shutil.copy2(source, target)
 
 
+def _copy_if_missing(source: Path, target: Path) -> bool:
+    """Restores a user-facing project file only when it is missing.
+
+    Existing source files are deliberately not overwritten by an older EXE.
+    """
+    if target.exists() or not source.exists():
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+    return True
+
+
 def frozen_bootstrap() -> int:
     """One-file EXE: entpackt nur den eingebetteten App-Code in die verwaltete
     Runtime, richtet .venv/Playwright bei Bedarf ein und startet die App daraus.
@@ -756,13 +1062,34 @@ def frozen_bootstrap() -> int:
     embedded = meipass / "embedded"
     managed_script = root / "runtime" / "app" / "WhatsAppWeb.pyw"
     embedded_script = embedded / "WhatsAppWeb.pyw"
+    embedded_setup = embedded / "Setup.bat"
+    embedded_features = embedded / "Features.bat"
     embedded_icon = embedded / "assets" / "whatsapp_web_py.ico"
     if not embedded_script.exists():
         message("Eingebetteter WhatsAppWeb.pyw-Code fehlt in der EXE.", error=True)
         return 10
+
+    # Die verwaltete Laufzeitkopie folgt immer der EXE-Version. Benutzerdateien
+    # im Hauptordner werden dagegen ausschließlich wiederhergestellt, wenn sie
+    # wirklich fehlen, damit eine neuere manuelle Version nicht downgraded wird.
     _copy_if_changed(embedded_script, managed_script)
+    restored: list[str] = []
+    if _copy_if_missing(embedded_script, root / "WhatsAppWeb.pyw"):
+        restored.append("WhatsAppWeb.pyw")
+    if _copy_if_missing(embedded_setup, root / "Setup.bat"):
+        restored.append("Setup.bat")
+    if _copy_if_missing(embedded_features, root / "Features.bat"):
+        restored.append("Features.bat")
     if embedded_icon.exists():
         _copy_if_changed(embedded_icon, root / "assets" / "whatsapp_web_py.ico")
+    if restored:
+        try:
+            data_dir = root / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            with (data_dir / "runtime.log").open("a", encoding="utf-8") as f:
+                f.write(f"[{dt.datetime.now().isoformat(timespec='seconds')}] EXE Self-Heal: wiederhergestellt: {', '.join(restored)}\n")
+        except OSError:
+            pass
 
     env = os.environ.copy()
     env["WA_PORTABLE_ROOT"] = str(root)
@@ -796,10 +1123,28 @@ def frozen_bootstrap() -> int:
             return 13
         subprocess.call([str(venv_python), str(managed_script), "--set-theme", "dark", "--quiet"], cwd=str(root), env=env, **win_hidden_kwargs())
         subprocess.call([str(venv_python), str(managed_script), "--set-microphone", "on", "--quiet"], cwd=str(root), env=env, **win_hidden_kwargs())
-        subprocess.call([str(venv_python), str(managed_script), "--create-shortcut", "--quiet"], cwd=str(root), env=env, **win_hidden_kwargs())
         marker = root / "data" / "exe_setup_complete"
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(VERSION, encoding="utf-8")
+
+    # Self-Heal der Verknüpfung ist absichtlich NICHT an first_setup gekoppelt.
+    # Löscht der Benutzer die .lnk oder verschiebt den portablen Ordner, wird sie
+    # beim nächsten EXE-Start mit dem aktuellen EXE-Pfad neu erzeugt.
+    shortcut = root / f"{APP_NAME}.lnk"
+    shortcut_state_path = root / "data" / "exe_shortcut_state.json"
+    expected_shortcut_state = {"version": VERSION, "target": str(Path(sys.executable).resolve())}
+    try:
+        current_shortcut_state = json.loads(shortcut_state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        current_shortcut_state = {}
+    shortcut_refresh = (not shortcut.exists()) or current_shortcut_state != expected_shortcut_state
+    if shortcut_refresh:
+        code = subprocess.call([str(venv_python), str(managed_script), "--create-shortcut", "--quiet"], cwd=str(root), env=env, **win_hidden_kwargs())
+        if code == 0 and shortcut.exists():
+            shortcut_state_path.parent.mkdir(parents=True, exist_ok=True)
+            shortcut_state_path.write_text(json.dumps(expected_shortcut_state, ensure_ascii=False, indent=2), encoding="utf-8")
+        else:
+            message("Die portable Verknüpfung konnte nicht automatisch wiederhergestellt werden.\nDie App startet trotzdem. Siehe data\\runtime.log", error=True)
 
     # EXE-Modus: bewusst python.exe + CREATE_NO_WINDOW statt pythonw.exe.
     # Damit bleibt der Start komplett ohne CMD-Fenster, aber selbst Fehler des
